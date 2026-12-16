@@ -125,7 +125,12 @@ export function AprobarSolicitudSheet({
     }
 
     const limite = Date.now() + MARGEN_FUTURO_MS;
-    if (fichajes.some((fichaje) => Date.parse(fichaje.occurred_at) > limite)) {
+    const futuros = fichajes.filter((fichaje) => Date.parse(fichaje.occurred_at) > limite);
+    if (futuros.length > 0) {
+      // La entrada ya pasó y la salida no: sigue trabajando, y la salida no hace falta.
+      if (kind === 'forgot_clock_in' && futuros.every((fichaje) => fichaje.type === 'clock_out')) {
+        return t('requests.approveErrorFutureClockOut');
+      }
       return t('requests.approveErrorFuture');
     }
     return fichajes;
@@ -141,6 +146,8 @@ export function AprobarSolicitudSheet({
     onConfirm(resultado, comentario.trim() === '' ? null : comentario.trim());
   };
 
+  // De hoy, la persona suele seguir trabajando: la salida se deja vacía (16-dic).
+  const esDeHoy = fecha === dateKeyOf(new Date(), timezone);
   const mediodia = localDateTimeToInstant(fecha, '12:00', timezone);
   const diaLegible = mediodia === null ? fecha : formatLongDate(mediodia, timezone, language);
   const aviso = invalido ?? error;
@@ -246,7 +253,7 @@ export function AprobarSolicitudSheet({
         {kind === 'forgot_clock_in' ? (
           <Stack gap={spacing.xs}>
             <FormField
-              label={t('requests.clockOutOptional')}
+              label={t(esDeHoy ? 'requests.clockOutTodayLabel' : 'requests.clockOutOptional')}
               value={salida}
               onChangeText={setSalida}
               placeholder="17:00"
@@ -254,7 +261,7 @@ export function AprobarSolicitudSheet({
               testID="approve-clock-out"
             />
             <AppText variant="help" tone="muted">
-              {t('requests.clockOutOptionalHint')}
+              {t(esDeHoy ? 'requests.clockOutTodayHint' : 'requests.clockOutOptionalHint')}
             </AppText>
           </Stack>
         ) : null}

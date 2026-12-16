@@ -14,6 +14,7 @@ import { audit, membershipOf, requireManagesLocation, requireUid } from './share
 import { anotarCambioTrasAprobar } from './shared/periodo-aprobado';
 import { politicasDe } from './shared/politicas';
 import { enOrden, recorrer } from './shared/secuencia';
+import { iguales, mismoMinuto, pendientesDe } from './shared/solicitudes-repetidas';
 import { zonaSegura } from './shared/zonas';
 import {
   corregirSalidaConFichaje,
@@ -286,12 +287,31 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
     comentario === null ? '' : ` — ${comentario}`
   }`;
 
+  /**
+   * Marca la solicitud y, con ella, las iguales que la persona mandó de más (16-dic): mismo
+   * tipo, día y hora. `escribir` añade lo que vaya en la misma transacción.
+   */
+  const resolverConIguales = (
+    extra: Record<string, unknown> = {},
+    escribir: (tx: FirebaseFirestore.Transaction) => void = () => undefined,
+  ) =>
+    db.runTransaction(async (tx) => {
+      if (!pendiente((await tx.get(requestRef)).data()?.status)) throw yaResuelta();
+      const repetidas = iguales(
+        requestId,
+        solicitud,
+        (await tx.get(pendientesDe(employeeId))).docs,
+      );
+      escribir(tx);
+      tx.update(requestRef, { ...resolucion, ...extra });
+      for (const repetida of repetidas) {
+        tx.update(repetida.ref, { ...resolucion, ...extra, duplicate_of: requestId });
+      }
+    });
+
   // ------------------------------------------------------------- rechazar
   if (decision === 'rejected') {
-    await db.runTransaction(async (tx) => {
-      if (!pendiente((await tx.get(requestRef)).data()?.status)) throw yaResuelta();
-      tx.update(requestRef, resolucion);
-    });
+    await resolverConIguales();
     await audit({
       organizationId,
       actorUserId: uid,
@@ -327,10 +347,7 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
         requestId,
       });
     }
-    await db.runTransaction(async (tx) => {
-      if (!pendiente((await tx.get(requestRef)).data()?.status)) throw yaResuelta();
-      tx.update(requestRef, resolucion);
-    });
+    await resolverConIguales();
     await audit({
       organizationId,
       actorUserId: uid,
@@ -342,9 +359,9 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
   }
 
   // ------------------------------------ aprobar un «olvidé marcar»: registrarlo
-  const nuevos = fichajesPedidos(kind, request.data?.p_events, requestId, organizationId);
+  const pedidos = fichajesPedidos(kind, request.data?.p_events, requestId, organizationId);
   // Un fichaje que falta es de antes, nunca de una hora que no llegó (1-oct).
-  for (const nuevo of nuevos) noEnElFuturo(nuevo.occurred_at, 'fichaje');
+  for (const nuevo of pedidos) noEnElFuturo(nuevo.occurred_at, 'fichaje');
 
   /*
    * «OLVIDÉ MARCAR LA SALIDA» DE UNA JORNADA QUE YA CERRÓ EL SISTEMA (8-oct): se mueve esa
@@ -352,23 +369,20 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
    * a esa hora la persona ya figuraba fuera. Ver `jornadaCerradaSolaEn`.
    */
   const unaSalida =
-    kind === 'forgot_clock_out' && nuevos.length === 1 && nuevos[0]!.tipo === 'clock_out';
+    kind === 'forgot_clock_out' && pedidos.length === 1 && pedidos[0]!.tipo === 'clock_out';
   const cerradaSola = unaSalida
-    ? await jornadaCerradaSolaEn(employeeId, nuevos[0]!.occurred_at)
+    ? await jornadaCerradaSolaEn(employeeId, pedidos[0]!.occurred_at)
     : null;
   if (
     cerradaSola !== null &&
     (await corregirSalidaConFichaje(cerradaSola.id, cerradaSola.datos, {
       uid,
       reason: motivo,
-      newEndsAt: nuevos[0]!.occurred_at,
+      newEndsAt: pedidos[0]!.occurred_at,
       requestId,
     }))
   ) {
-    await db.runTransaction(async (tx) => {
-      if (!pendiente((await tx.get(requestRef)).data()?.status)) throw yaResuelta();
-      tx.update(requestRef, { ...resolucion, work_session_id: cerradaSola.id });
-    });
+    await resolverConIguales({ work_session_id: cerradaSola.id });
     await audit({
       organizationId,
       actorUserId: uid,
@@ -407,6 +421,43 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
     await db.collection(COLLECTIONS.timeEvents).where('employee_id', '==', employeeId).get()
   ).docs.map((doc) => ({ id: doc.id, ...doc.data() }));
 
+  /*
+   * LO QUE YA ESTÁ REGISTRADO NO SE REGISTRA OTRA VEZ, Y NO IMPIDE APROBAR (16-dic). Andree
+   * agregó a mano la entrada de las 11:00 de Emilia y después quiso aprobar su solicitud de
+   * las 11:00: salía «ya figuraba dentro» y no había forma de aceptarla. Un fichaje del mismo
+   * tipo, en el mismo minuto y que cuenta es el que se pedía: la solicitud queda aprobada y
+   * atada a su jornada. Si además trae la salida, se registra solo la salida.
+   */
+  const queCuentan = recorrer(enOrden<Record<string, unknown>>(existentes)).filter(
+    (paso) => paso.cuenta,
+  );
+  const yaRegistrado = (pedido: FichajeNuevo) =>
+    queCuentan.findIndex(
+      (paso) =>
+        paso.tipo === pedido.tipo && mismoMinuto(paso.evento.occurred_at, pedido.occurred_at),
+    );
+  const nuevos = pedidos.filter((pedido) => yaRegistrado(pedido) === -1);
+  if (nuevos.length === 0) {
+    let desde = yaRegistrado(pedidos[0]!);
+    while (desde > 0 && queCuentan[desde]?.tipo !== 'clock_in') desde -= 1;
+    const jornada = `${employeeId}_${String(queCuentan[desde]?.evento.occurred_at)}`;
+    await resolverConIguales({ work_session_id: jornada });
+    await audit({
+      organizationId,
+      actorUserId: uid,
+      action: 'time_edit_request_approved',
+      entityType: 'time_edit_request',
+      entityId: requestId,
+      after: { already_recorded: true },
+    });
+    return {
+      status: 'approved',
+      applied: true,
+      eventIds: [] as string[],
+      workSessionId: jornada,
+    };
+  }
+
   const primera = nuevos[0]!;
   const plan = planDeLaAprobacion({
     existentes,
@@ -444,9 +495,12 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
     )?.shift_id ?? null;
   const primeraSecuencia = await reservarSecuencias(nuevos.length);
 
-  await db.runTransaction(async (tx) => {
-    if (!pendiente((await tx.get(requestRef)).data()?.status)) throw yaResuelta();
-
+  // La solicitud queda atada a su jornada, que al crearse no existía.
+  const aplicado = {
+    work_session_id: sesionId,
+    applied_event_ids: nuevos.map((nuevo) => nuevo.id),
+  };
+  await resolverConIguales(aplicado, (tx) => {
     nuevos.forEach((nuevo, i) => {
       tx.create(
         db.collection(COLLECTIONS.timeEvents).doc(nuevo.id),
@@ -486,13 +540,6 @@ export const reviewTimeEditRequest = onCall({ timeoutSeconds: 120 }, async (requ
         channel: 'manager_app',
         request_id: requestId,
       });
-    });
-
-    tx.update(requestRef, {
-      ...resolucion,
-      // La solicitud queda atada a su jornada, que al crearse no existía.
-      work_session_id: sesionId,
-      applied_event_ids: nuevos.map((nuevo) => nuevo.id),
     });
   });
 

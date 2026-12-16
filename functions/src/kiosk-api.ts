@@ -20,6 +20,7 @@ import { deLaJornada } from './shared/hora-de-la-jornada';
 import { datosDelFichaje, demasiadoAtrasado, horaDelFichajeSinRed } from './shared/validar-fichaje';
 import { instanteLocal, zonaSegura } from './shared/zonas';
 import { puestosPorEmpleado } from './shared/puestos';
+import { ocupaElLugarDe, pendientesDe } from './shared/solicitudes-repetidas';
 import { salDeBcrypt, verificadorSinConexion } from './shared/verificador';
 import {
   ACTION_TOKEN_TTL_SECONDS,
@@ -1094,7 +1095,7 @@ export const submitTimeEditRequest = onCall(OPCIONES_CON_SECRETO, async (request
     abierta === undefined ? null : String(abierta.starts_at),
   );
 
-  const doc = await db.collection(COLLECTIONS.timeEditRequests).add({
+  const fila = {
     organization_id: kiosk.organizationId,
     employee_id: employeeId,
     location_id: kiosk.locationId,
@@ -1124,11 +1125,33 @@ export const submitTimeEditRequest = onCall(OPCIONES_CON_SECRETO, async (request
     reviewer_comment: null,
     created_at: nowISO(),
     updated_at: nowISO(),
+  };
+
+  /*
+   * SI YA HAY UNA PENDIENTE DE LO MISMO, SE ACTUALIZA ESA (16-dic) y no se crea otra: la
+   * Bandeja enseñaba dos veces la entrada de la misma persona. Vale la última hora que
+   * escribió. En transacción, para que dos toques seguidos no dejen dos.
+   */
+  const requestId = await db.runTransaction(async (tx) => {
+    const pendiente = (await tx.get(pendientesDe(employeeId))).docs.find((doc) =>
+      ocupaElLugarDe(fila, doc.data()),
+    );
+    if (pendiente !== undefined) {
+      tx.update(pendiente.ref, {
+        proposed_value: fila.proposed_value,
+        reason: fila.reason,
+        updated_at: fila.updated_at,
+      });
+      return pendiente.id;
+    }
+    const nueva = db.collection(COLLECTIONS.timeEditRequests).doc();
+    tx.create(nueva, fila);
+    return nueva.id;
   });
 
   // `status` lo exige el esquema del cliente, y sin el la solicitud se creaba pero el
   // reloj decia «No pudimos completar la accion»: la persona la mandaba tres veces.
-  return { requestId: doc.id, status: 'pending' as const };
+  return { requestId, status: 'pending' as const };
 });
 
 /**
